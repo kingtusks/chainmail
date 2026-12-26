@@ -1,3 +1,3 @@
 [workspace]
-members = ["proto"]
+members = ["proto", "server"]
 resolver = "3"
