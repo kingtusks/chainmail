@@ -40,6 +40,17 @@ fn main() -> std::io::Result<()> {
     socket.send(&Packet::Register { key }.encode())?;
     println!("{} is up as {ip}", device.name()?);
 
+    //register again every 10 seconds
+    let register_socket = socket.try_clone()?;
+    thread::spawn(move || {
+        loop {
+            thread::sleep(Duration::from_secs(10));
+            if let Err(e) = register_socket.send(&Packet::Register { key }.encode()) {
+                eprintln!("register failed: {e}");
+            }
+        }
+    });
+
     let tunnel = Arc::new(Mutex::new(Tunn::new(
         private,
         PublicKey::from(peer),
@@ -57,10 +68,19 @@ fn main() -> std::io::Result<()> {
         let mut buf = [0u8; 2048];
         let mut out = [0u8; 2048];
         loop {
-            let len = receiver.recv(&mut buf).expect("receive failed");
+            let len = match receiver.recv(&mut buf) {
+                Ok(len) => len,
+                Err(e) => {
+                    eprintln!("receive failed: {e}");
+                    thread::sleep(Duration::from_secs(1));
+                    continue;
+                }
+            };
+
             let Some(Packet::Data { peer: source, payload }) = Packet::parse(&buf[..len]) else {
                 continue;
             };
+
             if source != peer {
                 continue;
             }
