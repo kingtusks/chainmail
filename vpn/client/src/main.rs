@@ -1,18 +1,35 @@
-use std::net::{Ipv4Addr, TcpStream, UdpSocket};
+use std::error::Error;
+use std::fs::OpenOptions;
 use std::io::{Read, Write};
+use std::net::{Ipv4Addr, Shutdown, TcpStream, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use boringtun::noise::{Tunn, TunnResult};
+use boringtun::x25519::{PublicKey, StaticSecret};
 use proto::{Key, Packet};
 use tun_rs::DeviceBuilder;
 
-fn make_key(name: &str) -> Key {
-    format!("{name:0>32}")
-        .into_bytes()
-        .try_into()
-        .expect("name must be at most 32 bytes")
+fn keygen(path: &str) -> std::io::Result<()> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).expect("no randomness available");
+
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(hex::encode(bytes).as_bytes())?;
+
+    let public = PublicKey::from(&StaticSecret::from(bytes));
+    println!("{}", hex::encode(public.as_bytes()));
+    Ok(())
+}
+
+fn parse_key(text: &str) -> Key {
+    let mut key = [0u8; 32];
+    hex::decode_to_slice(text.trim(), &mut key).expect("a key is 64 hex characters");
+    key
 }
 
 fn relay(socket: &UdpSocket, peer: Key, payload: &[u8]) {
@@ -27,10 +44,27 @@ struct Peer {
     tunnel: Mutex<Tunn>,
 }
 
-fn fetch_list(server: &str) -> std::io::Result<String> {
-    let mut list = String::new();
-    TcpStream::connect(server)?.read_to_string(&mut list)?;
-    Ok(list)
+fn fetch_list(
+    server: &str,
+    private: &StaticSecret,
+    server_key: Key,
+) -> Result<String, Box<dyn Error>> {
+    let mut noise = snow::Builder::new("Noise_IK_25519_ChaChaPoly_BLAKE2s".parse()?)
+        .prologue(b"mesh list v1")?
+        .local_private_key(&private.to_bytes())?
+        .remote_public_key(&server_key)?
+        .build_initiator()?;
+    let mut buf = vec![0u8; 65535];
+
+    let mut stream = TcpStream::connect(server)?;
+    let len = noise.write_message(&[], &mut buf)?;
+    stream.write_all(&buf[..len])?;
+    stream.shutdown(Shutdown::Write)?;
+
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply)?;
+    let len = noise.read_message(&reply, &mut buf)?;
+    Ok(String::from_utf8(buf[..len].to_vec())?)
 }
 
 fn load_devices(list: &str, private: &StaticSecret) -> (Ipv4Addr, Vec<Peer>) {
@@ -68,15 +102,17 @@ fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
-    let (server, key_file) = match args[..] {
+    let (server, key_file, server_key) = match args[..] {
         ["keygen", path] => return keygen(path),
-        [server, key_file] => (server, key_file),
+        [server, key_file, server_key] => (server, key_file, server_key),
         _ => panic!("{usage}"),
     };
+
     let private = StaticSecret::from(parse_key(&std::fs::read_to_string(key_file)?));
     let key = PublicKey::from(&private).to_bytes();
-    let (ip, peers) = load_devices(&fetch_list(server)?, &private);
-    let peers = Arc::new(peers);
+    let list = fetch_list(server, &private, parse_key(server_key))
+        .expect("could not get the device list (is this device on it?)");
+    let (ip, peers) = load_devices(&list, &private); let peers = Arc::new(peers);
 
     let device = Arc::new(
         DeviceBuilder::new()

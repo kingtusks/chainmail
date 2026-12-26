@@ -4,5 +4,9 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+boringtun = "0.7"
+getrandom = "0.4"
+hex = "0.4"
 proto = { version = "0.1.0", path = "../proto" }
+snow = "0.10"
 tun-rs = "2"
