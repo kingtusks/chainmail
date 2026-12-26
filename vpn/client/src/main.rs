@@ -1,4 +1,5 @@
-use std::net::{Ipv4Addr, UdpSocket};
+use std::net::{Ipv4Addr, TcpStream, UdpSocket};
+use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -26,12 +27,24 @@ struct Peer {
     tunnel: Mutex<Tunn>,
 }
 
-fn load_peers(path: &str, private: &StaticSecret) -> std::io::Result<Vec<Peer>> {
-    let text = std::fs::read_to_string(path)?;
+fn fetch_list(server: &str) -> std::io::Result<String> {
+    let mut list = String::new();
+    TcpStream::connect(server)?.read_to_string(&mut list)?;
+    Ok(list)
+}
+
+fn load_devices(list: &str, private: &StaticSecret) -> (Ipv4Addr, Vec<Peer>) {
+    let my_key = PublicKey::from(private).to_bytes();
+    let mut my_ip = None;
     let mut peers = Vec::new();
-    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+    for line in list.lines().filter(|line| !line.trim().is_empty()) {
         let (ip, key) = line.trim().split_once(' ').expect("expected: <ip> <key>");
+        let ip = ip.parse().expect("bad device ip");
         let key = parse_key(key);
+        if key == my_key {
+            my_ip = Some(ip);
+            continue;
+        }
         let tunnel = Tunn::new(
             private.clone(),
             PublicKey::from(key),
@@ -41,29 +54,29 @@ fn load_peers(path: &str, private: &StaticSecret) -> std::io::Result<Vec<Peer>> 
             None,
         );
         peers.push(Peer {
-            ip: ip.parse().expect("bad peer ip"),
+            ip,
             key,
             tunnel: Mutex::new(tunnel),
         });
     }
-    Ok(peers)
+    (my_ip.expect("this device is not in the server's list"), peers)
 }
 
 fn main() -> std::io::Result<()> {
     let usage = "usage: client keygen <file>
-       client <server:port> <my-ip> <key-file> <peers-file>";
+       client <server:port> <key-file>";
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
-    let (server, ip, key_file, peers_file) = match args[..] {
+    let (server, key_file) = match args[..] {
         ["keygen", path] => return keygen(path),
-        [server, ip, key_file, peers_file] => (server, ip, key_file, peers_file),
+        [server, key_file] => (server, key_file),
         _ => panic!("{usage}"),
     };
-    let ip: Ipv4Addr = ip.parse().expect(usage);
     let private = StaticSecret::from(parse_key(&std::fs::read_to_string(key_file)?));
     let key = PublicKey::from(&private).to_bytes();
-    let peers = Arc::new(load_peers(peers_file, &private)?);
+    let (ip, peers) = load_devices(&fetch_list(server)?, &private);
+    let peers = Arc::new(peers);
 
     let device = Arc::new(
         DeviceBuilder::new()

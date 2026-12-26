@@ -1,5 +1,7 @@
 use std::collections::HashMap;
-use std::net::{SocketAddr, UdpSocket};
+use std::io::Write;
+use std::net::{SocketAddr, TcpListener, UdpSocket};
+use std::thread;
 
 use proto::{Key, Packet};
 
@@ -7,6 +9,18 @@ fn main() -> std::io::Result<()> {
     let socket = UdpSocket::bind("0.0.0.0:4000")?;
     println!("listening on {}", socket.local_addr()?);
 
+    let listener = TcpListener::bind("0.0.0.0:4000")?;
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let result = stream.and_then(|mut stream| {
+                let list = std::fs::read_to_string("devices.txt")?;
+                stream.write_all(list.as_bytes())
+            });
+            if let Err(e) = result {
+                eprintln!("could not send device list: {e}");
+            }
+        }
+    });
     let mut peers: HashMap<Key, SocketAddr> = HashMap::new();
     let mut buf = [0u8; 2048];
     loop {
