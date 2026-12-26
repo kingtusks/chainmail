@@ -1,43 +1,22 @@
-use std::io::BufRead;
-use std::net::UdpSocket;
-use std::thread;
+use std::net::Ipv4Addr;
 
-use proto::{Key, Packet};
+use tun_rs::DeviceBuilder;
 
-fn make_key(name: &str) -> Key {
-    format!("{name:0>32}")
-        .into_bytes()
-        .try_into()
-        .expect("name must be at most 32 bytes")
-}
-
+//no chat for a bit cus
 fn main() -> std::io::Result<()> {
-    let mut args = std::env::args().skip(1);
-    let name = args.next().expect("usage: client <name> <peer>");
-    let peer_name = args.next().expect("usage: client <name> <peer>");
-    let peer = make_key(&peer_name);
+    let device = DeviceBuilder::new()
+        .ipv4(Ipv4Addr::new(10, 77, 0, 1), 24, None)
+        .mtu(1280)
+        .build_sync()?;
+    println!("created {}", device.name()?);
 
-    let socket = UdpSocket::bind("0.0.0.0:0")?;
-    socket.connect("127.0.0.1:4000")?;
-    socket.send(&Packet::Register { key: make_key(&name) }.encode())?;
-    println!("registered as {name}, type to message {peer_name}");
-
-    let receiver = socket.try_clone()?;
-    thread::spawn(move || {
-        let mut buf = [0u8; 2048];
-        loop {
-            let len = receiver.recv(&mut buf).expect("receive failed");
-            if let Some(Packet::Data { payload, .. }) = Packet::parse(&buf[..len]) {
-                println!("{peer_name}: {}", String::from_utf8_lossy(payload));
-            }
-        }
-    });
-
-    for line in std::io::stdin().lock().lines() {
-        let line = line?;
-        if !line.is_empty() {
-            socket.send(&Packet::Data { peer, payload: line.as_bytes() }.encode())?;
+    let mut buf = [0u8; 2048];
+    loop {
+        let len = device.recv(&mut buf)?;
+        let packet = &buf[..len];
+        if len >= 20 && packet[0] >> 4 == 4 {
+            let to = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
+            println!("{len} bytes to {to}");
         }
     }
-    Ok(())
 }

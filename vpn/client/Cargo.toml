@@ -5,3 +5,4 @@ edition = "2024"
 
 [dependencies]
 proto = { version = "0.1.0", path = "../proto" }
+tun-rs = "2"
