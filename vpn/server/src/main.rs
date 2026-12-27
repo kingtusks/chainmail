@@ -4,9 +4,12 @@ use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use proto::{Key, Packet};
+use x25519_dalek::{PublicKey, StaticSecret};
+
+const MAX_CLOCK_SKEW_MS: u64 = 5 * 60 * 1000;
 
 fn create_token() -> std::io::Result<()> {
     let mut bytes = [0u8; 16];
@@ -78,6 +81,20 @@ fn send_list(mut stream: TcpStream, private: &[u8]) -> Result<(), Box<dyn Error>
     Ok(())
 }
 
+fn is_listed(key: &Key) -> bool {
+    let key = hex::encode(key);
+    let list = std::fs::read_to_string("devices.txt").unwrap_or_default();
+    list.lines()
+        .any(|line| line.split_whitespace().nth(1) == Some(key.as_str()))
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock is before 1970")
+        .as_millis() as u64
+}
+
 fn main() -> std::io::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("token") {
         return create_token();
@@ -88,6 +105,8 @@ fn main() -> std::io::Result<()> {
 
     let text = std::fs::read_to_string("server.key")?;
     let private = hex::decode(text.trim()).expect("server.key is not valid hex");
+    let bytes: [u8; 32] = private.as_slice().try_into().expect("server.key must be 32 bytes");
+    let relay_key = StaticSecret::from(bytes);
     let listener = TcpListener::bind("0.0.0.0:4000")?;
     thread::spawn(move || {
         for stream in listener.incoming() {
@@ -101,11 +120,25 @@ fn main() -> std::io::Result<()> {
     });
 
     let mut peers: HashMap<Key, SocketAddr> = HashMap::new();
+    let mut last_seen: HashMap<Key, u64> = HashMap::new();
     let mut buf = [0u8; 2048];
     loop {
         let (len, from) = socket.recv_from(&mut buf)?;
         match Packet::parse(&buf[..len]) {
-            Some(Packet::Register { key }) => {
+            Some(Packet::Register { key, time, mac }) => {
+                if !is_listed(&key) {
+                    peers.remove(&key);
+                    println!("{from}: rejected, not in devices.txt");
+                    continue;
+                }
+                let secret = relay_key.diffie_hellman(&PublicKey::from(key)).to_bytes();
+                let fresh = now_ms().abs_diff(time) <= MAX_CLOCK_SKEW_MS
+                    && last_seen.get(&key).is_none_or(|&last| time > last);
+                if !fresh || !proto::verify_register(&secret, &key, time, &mac) {
+                    println!("{from}: rejected, bad proof or old timestamp");
+                    continue;
+                }
+                last_seen.insert(key, time);
                 peers.insert(key, from);
                 println!("{from}: registered ({} known)", peers.len());
             }

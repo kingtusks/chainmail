@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpStream, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
@@ -35,6 +35,16 @@ fn parse_key(text: &str) -> Key {
 fn relay(socket: &UdpSocket, peer: Key, payload: &[u8]) {
     if let Err(e) = socket.send(&Packet::Data { peer, payload }.encode()) {
         eprintln!("send failed: {e}");
+    }
+}
+
+fn register(socket: &UdpSocket, secret: &[u8; 32], key: Key) {
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock is before 1970")
+        .as_millis() as u64;
+    if let Err(e) = socket.send(&proto::register(secret, key, time)) {
+        eprintln!("register failed: {e}");
     }
 }
 
@@ -125,16 +135,15 @@ fn main() -> std::io::Result<()> {
 
     let socket = UdpSocket::bind("0.0.0.0:0")?;
     socket.connect(server)?;
-    socket.send(&Packet::Register { key }.encode())?;
-    println!("{} is up as {ip} with {} peers", device.name()?, peers.len());
+    let server_public = PublicKey::from(parse_key(server_key));
+    let secret = private.diffie_hellman(&server_public).to_bytes();
+    register(&socket, &secret, key);    println!("{} is up as {ip} with {} peers", device.name()?, peers.len());
 
     let register_socket = socket.try_clone()?;
     thread::spawn(move || {
         loop {
             thread::sleep(Duration::from_secs(10));
-            if let Err(e) = register_socket.send(&Packet::Register { key }.encode()) {
-                eprintln!("register failed: {e}");
-            }
+            register(&register_socket, &secret, key);
         }
     });
 
