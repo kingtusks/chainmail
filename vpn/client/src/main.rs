@@ -2,7 +2,8 @@ use std::error::Error;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpStream, UdpSocket};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -19,7 +20,9 @@ fn keygen(path: &str) -> std::io::Result<()> {
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path)?.write_all(hex::encode(bytes).as_bytes())?;
+    options
+        .open(path)?
+        .write_all(hex::encode(bytes).as_bytes())?;
 
     let public = PublicKey::from(&StaticSecret::from(bytes));
     println!("{}", hex::encode(public.as_bytes()));
@@ -68,6 +71,7 @@ fn fetch_list(
     let mut buf = vec![0u8; 65535];
 
     let mut stream = TcpStream::connect(server)?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let len = noise.write_message(token.as_bytes(), &mut buf)?;
     stream.write_all(&buf[..len])?;
     stream.shutdown(Shutdown::Write)?;
@@ -78,7 +82,15 @@ fn fetch_list(
     Ok(String::from_utf8(buf[..len].to_vec())?)
 }
 
-fn load_devices(list: &str, private: &StaticSecret) -> (Ipv4Addr, Vec<Peer>) {
+static NEXT_INDEX: AtomicU32 = AtomicU32::new(0);
+
+type Peers = Arc<RwLock<Vec<Arc<Peer>>>>;
+
+fn load_devices(
+    list: &str,
+    private: &StaticSecret,
+    old: &[Arc<Peer>],
+) -> (Ipv4Addr, Vec<Arc<Peer>>) {
     let my_key = PublicKey::from(private).to_bytes();
     let mut my_ip = None;
     let mut peers = Vec::new();
@@ -90,26 +102,42 @@ fn load_devices(list: &str, private: &StaticSecret) -> (Ipv4Addr, Vec<Peer>) {
             my_ip = Some(ip);
             continue;
         }
+        if let Some(peer) = old.iter().find(|peer| peer.key == key && peer.ip == ip) {
+            peers.push(peer.clone());
+            continue;
+        }
         let tunnel = Tunn::new(
             private.clone(),
             PublicKey::from(key),
             None,
             Some(25),
-            peers.len() as u32,
+            NEXT_INDEX.fetch_add(1, Ordering::Relaxed),
             None,
         );
-        peers.push(Peer {
+        peers.push(Arc::new(Peer {
             ip,
             key,
             tunnel: Mutex::new(tunnel),
-        });
+        }));
     }
-    (my_ip.expect("this device is not in the server's list"), peers)
+    (
+        my_ip.expect("this device is not in the server's list"),
+        peers,
+    )
+}
+
+fn find_peer(peers: &Peers, matches: impl Fn(&Peer) -> bool) -> Option<Arc<Peer>> {
+    peers
+        .read()
+        .unwrap()
+        .iter()
+        .find(|peer| matches(peer))
+        .cloned()
 }
 
 fn main() -> std::io::Result<()> {
     let usage = "usage: client keygen <file>
-       client <server:port> <key-file>";
+       client <server:port> <key-file> <server-public-key> [join-token]";
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
@@ -119,12 +147,12 @@ fn main() -> std::io::Result<()> {
         [server, key_file, server_key, token] => (server, key_file, server_key, token),
         _ => panic!("{usage}"),
     };
-
     let private = StaticSecret::from(parse_key(&std::fs::read_to_string(key_file)?));
     let key = PublicKey::from(&private).to_bytes();
     let list = fetch_list(server, &private, parse_key(server_key), token)
         .expect("could not get the device list (is this device on it?)");
-    let (ip, peers) = load_devices(&list, &private); let peers = Arc::new(peers);
+    let (ip, peers) = load_devices(&list, &private, &[]);
+    let peers: Peers = Arc::new(RwLock::new(peers));
 
     let device = Arc::new(
         DeviceBuilder::new()
@@ -137,13 +165,39 @@ fn main() -> std::io::Result<()> {
     socket.connect(server)?;
     let server_public = PublicKey::from(parse_key(server_key));
     let secret = private.diffie_hellman(&server_public).to_bytes();
-    register(&socket, &secret, key);    println!("{} is up as {ip} with {} peers", device.name()?, peers.len());
+    register(&socket, &secret, key);
+    println!(
+        "{} is up as {ip} with {} peers",
+        device.name()?,
+        peers.read().unwrap().len()
+    );
 
     let register_socket = socket.try_clone()?;
     thread::spawn(move || {
         loop {
             thread::sleep(Duration::from_secs(10));
             register(&register_socket, &secret, key);
+        }
+    });
+
+    let server_address = server.to_string();
+    let server_key = parse_key(server_key);
+    let my_private = private.clone();
+    let shared = peers.clone();
+    thread::spawn(move || {
+        loop {
+            thread::sleep(Duration::from_secs(30));
+            match fetch_list(&server_address, &my_private, server_key, "") {
+                Ok(list) => {
+                    let old = shared.read().unwrap().clone();
+                    let (_, new) = load_devices(&list, &my_private, &old);
+                    if new.len() != old.len() {
+                        println!("peer list updated: {} peers", new.len());
+                    }
+                    *shared.write().unwrap() = new;
+                }
+                Err(e) => eprintln!("could not refresh the peer list: {e}"),
+            }
         }
     });
 
@@ -162,10 +216,14 @@ fn main() -> std::io::Result<()> {
                     continue;
                 }
             };
-            let Some(Packet::Data { peer: source, payload }) = Packet::parse(&buf[..len]) else {
+            let Some(Packet::Data {
+                peer: source,
+                payload,
+            }) = Packet::parse(&buf[..len])
+            else {
                 continue;
             };
-            let Some(peer) = known.iter().find(|peer| peer.key == source) else {
+            let Some(peer) = find_peer(&known, |peer| peer.key == source) else {
                 continue;
             };
 
@@ -196,7 +254,8 @@ fn main() -> std::io::Result<()> {
         let mut out = [0u8; 2048];
         loop {
             thread::sleep(Duration::from_millis(250));
-            for peer in known.iter() {
+            let current = known.read().unwrap().clone();
+            for peer in current {
                 if let TunnResult::WriteToNetwork(message) =
                     peer.tunnel.lock().unwrap().update_timers(&mut out)
                 {
@@ -213,7 +272,7 @@ fn main() -> std::io::Result<()> {
         let packet = &buf[..len];
         if len >= 20 && packet[0] >> 4 == 4 {
             let to = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
-            if let Some(peer) = peers.iter().find(|peer| peer.ip == to)
+            if let Some(peer) = find_peer(&peers, |peer| peer.ip == to)
                 && let TunnResult::WriteToNetwork(message) =
                     peer.tunnel.lock().unwrap().encapsulate(packet, &mut out)
             {
