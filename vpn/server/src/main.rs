@@ -1,11 +1,52 @@
 use std::collections::HashMap;
 use std::error::Error;
+use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::thread;
 use std::time::Duration;
 
 use proto::{Key, Packet};
+
+fn create_token() -> std::io::Result<()> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("no randomness available");
+    let token = hex::encode(bytes);
+
+    let mut file = OpenOptions::new().create(true).append(true).open("tokens.txt")?;
+    writeln!(file, "{token}")?;
+    println!("{token}");
+    Ok(())
+}
+
+fn use_token(token: &str) -> std::io::Result<bool> {
+    let tokens = std::fs::read_to_string("tokens.txt").unwrap_or_default();
+    if !tokens.lines().any(|line| line == token) {
+        return Ok(false);
+    }
+    let rest: String = tokens
+        .lines()
+        .filter(|line| *line != token)
+        .map(|line| format!("{line}\n"))
+        .collect();
+    std::fs::write("tokens.txt", rest)?;
+    Ok(true)
+}
+
+fn add_device(list: &mut String, key: &str) -> Result<(), Box<dyn Error>> {
+    let ip = (1..255)
+        .map(|n| format!("10.77.0.{n}"))
+        .find(|ip| !list.lines().any(|line| line.split_whitespace().next() == Some(ip)))
+        .ok_or("no free IPs left")?;
+
+    if !list.is_empty() && !list.ends_with('\n') {
+        list.push('\n');
+    }
+    list.push_str(&format!("{ip} {key}\n"));
+    std::fs::write("devices.txt", list)?;
+    println!("added a device as {ip}");
+    Ok(())
+}
 
 fn send_list(mut stream: TcpStream, private: &[u8]) -> Result<(), Box<dyn Error>> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -17,12 +58,19 @@ fn send_list(mut stream: TcpStream, private: &[u8]) -> Result<(), Box<dyn Error>
     let mut request = Vec::new();
     (&mut stream).take(1024).read_to_end(&mut request)?;
     let mut buf = vec![0u8; 65535];
-    noise.read_message(&request, &mut buf)?;
-
+    let len = noise.read_message(&request, &mut buf)?;
+    let token = String::from_utf8(buf[..len].to_vec())?;
     let client = hex::encode(noise.get_remote_static().ok_or("no client key")?);
-    let list = std::fs::read_to_string("devices.txt")?;
-    if !list.lines().any(|line| line.split_whitespace().nth(1) == Some(client.as_str())) {
-        return Err(format!("unknown device {client}").into());
+    let mut list = std::fs::read_to_string("devices.txt").unwrap_or_default();
+    let known = list
+        .lines()
+        .any(|line| line.split_whitespace().nth(1) == Some(client.as_str()));
+
+    if !known {
+        if !use_token(&token)? {
+            return Err(format!("unknown device {client}").into());
+        }
+        add_device(&mut list, &client)?;
     }
 
     let len = noise.write_message(list.as_bytes(), &mut buf)?;
@@ -31,6 +79,10 @@ fn send_list(mut stream: TcpStream, private: &[u8]) -> Result<(), Box<dyn Error>
 }
 
 fn main() -> std::io::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("token") {
+        return create_token();
+    }
+
     let socket = UdpSocket::bind("0.0.0.0:4000")?;
     println!("listening on {}", socket.local_addr()?);
 

@@ -48,6 +48,7 @@ fn fetch_list(
     server: &str,
     private: &StaticSecret,
     server_key: Key,
+    token: &str,
 ) -> Result<String, Box<dyn Error>> {
     let mut noise = snow::Builder::new("Noise_IK_25519_ChaChaPoly_BLAKE2s".parse()?)
         .prologue(b"mesh list v1")?
@@ -57,7 +58,7 @@ fn fetch_list(
     let mut buf = vec![0u8; 65535];
 
     let mut stream = TcpStream::connect(server)?;
-    let len = noise.write_message(&[], &mut buf)?;
+    let len = noise.write_message(token.as_bytes(), &mut buf)?;
     stream.write_all(&buf[..len])?;
     stream.shutdown(Shutdown::Write)?;
 
@@ -102,15 +103,16 @@ fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
-    let (server, key_file, server_key) = match args[..] {
+    let (server, key_file, server_key, token) = match args[..] {
         ["keygen", path] => return keygen(path),
-        [server, key_file, server_key] => (server, key_file, server_key),
+        [server, key_file, server_key] => (server, key_file, server_key, ""),
+        [server, key_file, server_key, token] => (server, key_file, server_key, token),
         _ => panic!("{usage}"),
     };
 
     let private = StaticSecret::from(parse_key(&std::fs::read_to_string(key_file)?));
     let key = PublicKey::from(&private).to_bytes();
-    let list = fetch_list(server, &private, parse_key(server_key))
+    let list = fetch_list(server, &private, parse_key(server_key), token)
         .expect("could not get the device list (is this device on it?)");
     let (ip, peers) = load_devices(&list, &private); let peers = Arc::new(peers);
 
