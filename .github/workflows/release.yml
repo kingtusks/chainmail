@@ -14,7 +14,6 @@ jobs:
           - { os: ubuntu-22.04,   target: x86_64-unknown-linux-gnu, name: client-linux-x64 }
           - { os: windows-latest, target: x86_64-pc-windows-msvc,   name: client-windows-x64.exe }
           - { os: macos-latest,   target: aarch64-apple-darwin,     name: client-macos-arm64 }
-          - { os: macos-latest,   target: x86_64-apple-darwin,      name: client-macos-x64 }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
