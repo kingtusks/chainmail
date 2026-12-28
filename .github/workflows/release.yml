@@ -1,0 +1,50 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04,   target: x86_64-unknown-linux-gnu, name: client-linux-x64 }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc,   name: client-windows-x64.exe }
+          - { os: macos-latest,   target: aarch64-apple-darwin,     name: client-macos-arm64 }
+          - { os: macos-latest,   target: x86_64-apple-darwin,      name: client-macos-x64 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: vpn
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+      - run: cargo +stable build --release --locked -p client --target ${{ matrix.target }}
+      - name: Rename the binary
+        shell: bash
+        run: |
+          ext=""
+          if [[ "${{ runner.os }}" == "Windows" ]]; then ext=".exe"; fi
+          cp "target/${{ matrix.target }}/release/client$ext" "${{ matrix.name }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: vpn/${{ matrix.name }}
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
